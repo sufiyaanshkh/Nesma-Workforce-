@@ -7,7 +7,7 @@ from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, PlainTextResponse, JSONResponse
 from pydantic import BaseModel
-from sqlalchemy import create_engine, String, Integer, Float, DateTime, Date, Boolean, Text, ForeignKey
+from sqlalchemy import create_engine, String, Integer, Float, DateTime, Date, Boolean, Text, ForeignKey, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 BASE=Path(__file__).resolve().parent.parent
@@ -27,7 +27,51 @@ class Attendance(Base):
 class Break(Base):
     __tablename__="breaks"; id:Mapped[int]=mapped_column(Integer,primary_key=True); attendance_id:Mapped[int]=mapped_column(ForeignKey("attendance.id")); started_at:Mapped[datetime]=mapped_column(DateTime); ended_at:Mapped[datetime|None]=mapped_column(DateTime,nullable=True)
 class Project(Base):
-    __tablename__="projects"; id:Mapped[int]=mapped_column(Integer,primary_key=True); name:Mapped[str]=mapped_column(String(160)); client:Mapped[str]=mapped_column(String(160),default=""); event_date:Mapped[date|None]=mapped_column(Date,nullable=True); start_time:Mapped[str]=mapped_column(String(10),default=""); end_time:Mapped[str]=mapped_column(String(10),default=""); location:Mapped[str]=mapped_column(String(200),default=""); status:Mapped[str]=mapped_column(String(30),default="active"); budget_hours:Mapped[float]=mapped_column(Float,default=0); notes:Mapped[str]=mapped_column(Text,default=""); created_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
+    __tablename__="projects"
+    id:Mapped[int]=mapped_column(Integer,primary_key=True)
+    name:Mapped[str]=mapped_column(String(160))
+    client:Mapped[str]=mapped_column(String(160),default="")
+    project_type:Mapped[str]=mapped_column(String(30),default="project")
+    event_type:Mapped[str]=mapped_column(String(100),default="")
+    event_date:Mapped[date|None]=mapped_column(Date,nullable=True)
+    start_time:Mapped[str]=mapped_column(String(10),default="")
+    end_time:Mapped[str]=mapped_column(String(10),default="")
+    venue:Mapped[str]=mapped_column(String(200),default="")
+    setup_datetime:Mapped[str]=mapped_column(String(30),default="")
+    dismantle_datetime:Mapped[str]=mapped_column(String(30),default="")
+    location:Mapped[str]=mapped_column(String(200),default="")
+    crew:Mapped[str]=mapped_column(Text,default="")
+    equipment:Mapped[str]=mapped_column(Text,default="")
+    led_required:Mapped[float]=mapped_column(Float,default=0)
+    transportation:Mapped[str]=mapped_column(String(30),default="self")
+    stand:Mapped[str]=mapped_column(String(30),default="self")
+    checklist:Mapped[str]=mapped_column(Text,default="")
+    event_status:Mapped[str]=mapped_column(String(40),default="planning")
+    status:Mapped[str]=mapped_column(String(30),default="active")
+    budget_hours:Mapped[float]=mapped_column(Float,default=0)
+    notes:Mapped[str]=mapped_column(Text,default="")
+    created_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
+class InventoryItem(Base):
+    __tablename__="inventory_items"
+    id:Mapped[int]=mapped_column(Integer,primary_key=True)
+    name:Mapped[str]=mapped_column(String(160),unique=True)
+    category:Mapped[str]=mapped_column(String(80),default="General")
+    unit:Mapped[str]=mapped_column(String(30),default="nos")
+    available_qty:Mapped[float]=mapped_column(Float,default=0)
+    reorder_level:Mapped[float]=mapped_column(Float,default=0)
+    notes:Mapped[str]=mapped_column(Text,default="")
+    active:Mapped[bool]=mapped_column(Boolean,default=True)
+    created_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
+class EventInventory(Base):
+    __tablename__="event_inventory"
+    id:Mapped[int]=mapped_column(Integer,primary_key=True)
+    project_id:Mapped[int]=mapped_column(ForeignKey("projects.id"))
+    item_id:Mapped[int]=mapped_column(ForeignKey("inventory_items.id"))
+    issued_qty:Mapped[float]=mapped_column(Float,default=0)
+    returned_qty:Mapped[float]=mapped_column(Float,default=0)
+    issued_checked:Mapped[bool]=mapped_column(Boolean,default=False)
+    returned_checked:Mapped[bool]=mapped_column(Boolean,default=False)
+    notes:Mapped[str]=mapped_column(Text,default="")
 class TimeEntry(Base):
     __tablename__="time_entries"; id:Mapped[int]=mapped_column(Integer,primary_key=True); employee_id:Mapped[int]=mapped_column(ForeignKey("employees.id")); project_id:Mapped[int]=mapped_column(ForeignKey("projects.id")); started_at:Mapped[datetime]=mapped_column(DateTime); ended_at:Mapped[datetime|None]=mapped_column(DateTime,nullable=True); task:Mapped[str]=mapped_column(String(200),default=""); billable:Mapped[bool]=mapped_column(Boolean,default=True)
 class Task(Base):
@@ -43,6 +87,14 @@ class User(Base):
 class SystemEvent(Base):
     __tablename__="system_events"; id:Mapped[int]=mapped_column(Integer,primary_key=True); kind:Mapped[str]=mapped_column(String(60)); message:Mapped[str]=mapped_column(Text); created_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
 Base.metadata.create_all(engine)
+def migrate_schema():
+    existing={x["name"] for x in inspect(engine).get_columns("projects")}
+    additions={"project_type":"VARCHAR(30) DEFAULT 'project'","event_type":"VARCHAR(100) DEFAULT ''","venue":"VARCHAR(200) DEFAULT ''","setup_datetime":"VARCHAR(30) DEFAULT ''","dismantle_datetime":"VARCHAR(30) DEFAULT ''","crew":"TEXT DEFAULT ''","equipment":"TEXT DEFAULT ''","led_required":"FLOAT DEFAULT 0","transportation":"VARCHAR(30) DEFAULT 'self'","stand":"VARCHAR(30) DEFAULT 'self'","checklist":"TEXT DEFAULT ''","event_status":"VARCHAR(40) DEFAULT 'planning'"}
+    with engine.begin() as conn:
+        for name,definition in additions.items():
+            if name not in existing:
+                conn.execute(text("ALTER TABLE projects ADD COLUMN "+name+" "+definition))
+migrate_schema()
 AUTH_SECRET=os.getenv("AUTH_SECRET","change-this-secret-before-production").encode()
 def pw_hash(p):
     salt=secrets.token_hex(16); digest=hashlib.pbkdf2_hmac("sha256",p.encode(),salt.encode(),180000).hex(); return salt+"$"+digest
@@ -129,7 +181,7 @@ def change_password(request:Request,payload:dict):
 
 class GPS(BaseModel): lat:float;lon:float;accuracy:float|None=None
 class EmployeeIn(BaseModel): name:str;phone:str="";role:str="Employee";email:str="";password:str="Employee@123"
-class ProjectIn(BaseModel): name:str;client:str="";event_date:date|None=None;start_time:str="";end_time:str="";location:str="";status:str="active";budget_hours:float=0;notes:str=""
+class ProjectIn(BaseModel): name:str;client:str="";project_type:str="project";event_type:str="";event_date:date|None=None;start_time:str="";end_time:str="";venue:str="";setup_datetime:str="";dismantle_datetime:str="";location:str="";crew:str="";equipment:str="";led_required:float=0;transportation:str="self";stand:str="self";checklist:str="";event_status:str="planning";status:str="active";budget_hours:float=0;notes:str=""
 class TimeStart(BaseModel): employee_id:int;project_id:int;task:str="";billable:bool=True
 class LeaveIn(BaseModel): employee_id:int;start_date:date;end_date:date;reason:str="";leave_type:str="Casual"
 class TaskIn(BaseModel): title:str;description:str="";project_id:int|None=None;assignee_id:int|None=None;priority:str="medium";status:str="todo";due_date:date|None=None
