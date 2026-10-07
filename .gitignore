@@ -1,6 +1,9 @@
 __pycache__/
 *.pyc
 .venv/
+.venv*/
 .env
 nesma.db
 *.db
+data/
+.DS_Store
