@@ -88,12 +88,13 @@ class SystemEvent(Base):
     __tablename__="system_events"; id:Mapped[int]=mapped_column(Integer,primary_key=True); kind:Mapped[str]=mapped_column(String(60)); message:Mapped[str]=mapped_column(Text); created_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
 Base.metadata.create_all(engine)
 def migrate_schema():
+    tables=inspect(engine).get_table_names()
+    if "projects" not in tables:return
     existing={x["name"] for x in inspect(engine).get_columns("projects")}
     additions={"project_type":"VARCHAR(30) DEFAULT 'project'","event_type":"VARCHAR(100) DEFAULT ''","venue":"VARCHAR(200) DEFAULT ''","setup_datetime":"VARCHAR(30) DEFAULT ''","dismantle_datetime":"VARCHAR(30) DEFAULT ''","crew":"TEXT DEFAULT ''","equipment":"TEXT DEFAULT ''","led_required":"FLOAT DEFAULT 0","transportation":"VARCHAR(30) DEFAULT 'self'","stand":"VARCHAR(30) DEFAULT 'self'","checklist":"TEXT DEFAULT ''","event_status":"VARCHAR(40) DEFAULT 'planning'"}
     with engine.begin() as conn:
         for name,definition in additions.items():
-            if name not in existing:
-                conn.execute(text("ALTER TABLE projects ADD COLUMN "+name+" "+definition))
+            if name not in existing:conn.execute(text("ALTER TABLE projects ADD COLUMN "+name+" "+definition))
 migrate_schema()
 AUTH_SECRET=os.getenv("AUTH_SECRET","change-this-secret-before-production").encode()
 def pw_hash(p):
