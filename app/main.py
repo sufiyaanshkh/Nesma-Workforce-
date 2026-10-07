@@ -1,1 +1,317 @@
-"""NESMA Workforce API."""
+"""NESMA Workforce API (enhanced backend)."""
+from datetime import datetime, timezone, date, timedelta
+from math import radians, sin, cos, asin, sqrt
+from pathlib import Path
+import os
+from fastapi import FastAPI, HTTPException, Request, Query
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, PlainTextResponse, JSONResponse
+from pydantic import BaseModel
+from sqlalchemy import create_engine, String, Integer, Float, DateTime, Date, Boolean, Text, ForeignKey
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+
+BASE=Path(__file__).resolve().parent.parent
+DB_URL=os.getenv("DATABASE_URL",f"sqlite:///{BASE/'nesma.db'}")
+if DB_URL.startswith("postgres://"): DB_URL=DB_URL.replace("postgres://","postgresql://",1)
+engine=create_engine(DB_URL,connect_args={"check_same_thread":False} if DB_URL.startswith("sqlite") else {})
+SessionLocal=sessionmaker(bind=engine,autocommit=False,autoflush=False)
+class Base(DeclarativeBase): pass
+class CompanySettings(Base):
+    __tablename__="company_settings"; id:Mapped[int]=mapped_column(Integer,primary_key=True); company_name:Mapped[str]=mapped_column(String(160),default="NESMA Event Productions"); timezone:Mapped[str]=mapped_column(String(64),default="Asia/Kolkata"); work_start:Mapped[str]=mapped_column(String(10),default="09:00"); work_end:Mapped[str]=mapped_column(String(10),default="18:00"); break_minutes:Mapped[int]=mapped_column(Integer,default=60); overtime_after_hours:Mapped[float]=mapped_column(Float,default=8.0)
+class Employee(Base):
+    __tablename__="employees"; id:Mapped[int]=mapped_column(Integer,primary_key=True); name:Mapped[str]=mapped_column(String(120)); phone:Mapped[str]=mapped_column(String(40),default=""); role:Mapped[str]=mapped_column(String(80),default="Employee"); active:Mapped[bool]=mapped_column(Boolean,default=True); created_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
+class Location(Base):
+    __tablename__="locations"; id:Mapped[int]=mapped_column(Integer,primary_key=True); name:Mapped[str]=mapped_column(String(120)); lat:Mapped[float]=mapped_column(Float); lon:Mapped[float]=mapped_column(Float); radius_m:Mapped[float]=mapped_column(Float,default=50); active:Mapped[bool]=mapped_column(Boolean,default=True)
+class Attendance(Base):
+    __tablename__="attendance"; id:Mapped[int]=mapped_column(Integer,primary_key=True); employee_id:Mapped[int]=mapped_column(ForeignKey("employees.id")); clock_in:Mapped[datetime]=mapped_column(DateTime); clock_out:Mapped[datetime|None]=mapped_column(DateTime,nullable=True); in_lat:Mapped[float|None]=mapped_column(Float,nullable=True); in_lon:Mapped[float|None]=mapped_column(Float,nullable=True); in_accuracy:Mapped[float|None]=mapped_column(Float,nullable=True); out_lat:Mapped[float|None]=mapped_column(Float,nullable=True); out_lon:Mapped[float|None]=mapped_column(Float,nullable=True); out_accuracy:Mapped[float|None]=mapped_column(Float,nullable=True); verified:Mapped[bool]=mapped_column(Boolean,default=False); source:Mapped[str]=mapped_column(String(30),default="web")
+class Break(Base):
+    __tablename__="breaks"; id:Mapped[int]=mapped_column(Integer,primary_key=True); attendance_id:Mapped[int]=mapped_column(ForeignKey("attendance.id")); started_at:Mapped[datetime]=mapped_column(DateTime); ended_at:Mapped[datetime|None]=mapped_column(DateTime,nullable=True)
+class Project(Base):
+    __tablename__="projects"; id:Mapped[int]=mapped_column(Integer,primary_key=True); name:Mapped[str]=mapped_column(String(160)); client:Mapped[str]=mapped_column(String(160),default=""); event_date:Mapped[date|None]=mapped_column(Date,nullable=True); start_time:Mapped[str]=mapped_column(String(10),default=""); end_time:Mapped[str]=mapped_column(String(10),default=""); location:Mapped[str]=mapped_column(String(200),default=""); status:Mapped[str]=mapped_column(String(30),default="active"); budget_hours:Mapped[float]=mapped_column(Float,default=0); notes:Mapped[str]=mapped_column(Text,default=""); created_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
+class TimeEntry(Base):
+    __tablename__="time_entries"; id:Mapped[int]=mapped_column(Integer,primary_key=True); employee_id:Mapped[int]=mapped_column(ForeignKey("employees.id")); project_id:Mapped[int]=mapped_column(ForeignKey("projects.id")); started_at:Mapped[datetime]=mapped_column(DateTime); ended_at:Mapped[datetime|None]=mapped_column(DateTime,nullable=True); task:Mapped[str]=mapped_column(String(200),default=""); billable:Mapped[bool]=mapped_column(Boolean,default=True)
+class Task(Base):
+    __tablename__="tasks"; id:Mapped[int]=mapped_column(Integer,primary_key=True); project_id:Mapped[int|None]=mapped_column(ForeignKey("projects.id"),nullable=True); title:Mapped[str]=mapped_column(String(220)); description:Mapped[str]=mapped_column(Text,default=""); assignee_id:Mapped[int|None]=mapped_column(ForeignKey("employees.id"),nullable=True); priority:Mapped[str]=mapped_column(String(20),default="medium"); status:Mapped[str]=mapped_column(String(30),default="todo"); due_date:Mapped[date|None]=mapped_column(Date,nullable=True)
+class Leave(Base):
+    __tablename__="leaves"; id:Mapped[int]=mapped_column(Integer,primary_key=True); employee_id:Mapped[int]=mapped_column(ForeignKey("employees.id")); start_date:Mapped[date]=mapped_column(Date); end_date:Mapped[date]=mapped_column(Date); reason:Mapped[str]=mapped_column(Text,default=""); leave_type:Mapped[str]=mapped_column(String(40),default="Casual"); status:Mapped[str]=mapped_column(String(30),default="pending"); approved_by:Mapped[str]=mapped_column(String(120),default="")
+class Holiday(Base):
+    __tablename__="holidays"; id:Mapped[int]=mapped_column(Integer,primary_key=True); holiday_date:Mapped[date]=mapped_column(Date); name:Mapped[str]=mapped_column(String(160))
+class WhatsAppSession(Base):
+    __tablename__="whatsapp_sessions"; id:Mapped[int]=mapped_column(Integer,primary_key=True); phone:Mapped[str]=mapped_column(String(40),unique=True); pending_action:Mapped[str]=mapped_column(String(40),default=""); updated_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
+class SystemEvent(Base):
+    __tablename__="system_events"; id:Mapped[int]=mapped_column(Integer,primary_key=True); kind:Mapped[str]=mapped_column(String(60)); message:Mapped[str]=mapped_column(Text); created_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
+Base.metadata.create_all(engine)
+def now(): return datetime.now(timezone.utc).replace(tzinfo=None)
+def dist_m(a,b,c,d):
+    r=6371000;p1,p2=radians(a),radians(c);dp=radians(c-a);dl=radians(d-b);x=sin(dp/2)**2+cos(p1)*cos(p2)*sin(dl/2)**2;return 2*r*asin(sqrt(x))
+def current_att(db,eid): return db.query(Attendance).filter(Attendance.employee_id==eid,Attendance.clock_out==None).order_by(Attendance.id.desc()).first()
+def active_break(db,aid): return db.query(Break).filter(Break.attendance_id==aid,Break.ended_at==None).first()
+def seed(db):
+    if not db.query(CompanySettings).first(): db.add(CompanySettings())
+    if not db.query(Employee).first(): db.add(Employee(name="NESMA Employee",role="Event Technician"))
+    loc=db.query(Location).first()
+    if not loc: db.add(Location(name="NESMA Hubli Office",lat=15.3780529,lon=75.1413161,radius_m=50))
+    else: loc.name="NESMA Hubli Office";loc.lat=15.3780529;loc.lon=75.1413161;loc.radius_m=50
+    if not db.query(Project).first(): db.add(Project(name="Office / General",client="NESMA",location="Hubballi",status="active"))
+    db.commit()
+with SessionLocal() as db: seed(db)
+app=FastAPI(title="NESMA Workforce",version="2.0.0");app.mount("/static",StaticFiles(directory=BASE/"static"),name="static")
+class GPS(BaseModel): lat:float;lon:float;accuracy:float|None=None
+class EmployeeIn(BaseModel): name:str;phone:str="";role:str="Employee"
+class ProjectIn(BaseModel): name:str;client:str="";event_date:date|None=None;start_time:str="";end_time:str="";location:str="";status:str="active";budget_hours:float=0;notes:str=""
+class TimeStart(BaseModel): employee_id:int;project_id:int;task:str="";billable:bool=True
+class LeaveIn(BaseModel): employee_id:int;start_date:date;end_date:date;reason:str="";leave_type:str="Casual"
+class TaskIn(BaseModel): title:str;description:str="";project_id:int|None=None;assignee_id:int|None=None;priority:str="medium";status:str="todo";due_date:date|None=None
+class AttendanceEdit(BaseModel): clock_in:datetime|None=None;clock_out:datetime|None=None;note:str=""
+@app.get("/")
+def home(): return FileResponse(BASE/"static/index.html")
+@app.get("/api/health")
+def health(): return {"status":"online","service":"nesma-workforce","version":"2.0.0","time":now().isoformat()}
+@app.get("/api/bootstrap")
+def bootstrap():
+    with SessionLocal() as db:
+        s=db.query(CompanySettings).first();loc=db.query(Location).filter(Location.active==True).first()
+        return {"company":s.company_name,"timezone":s.timezone,"work_start":s.work_start,"work_end":s.work_end,"break_minutes":s.break_minutes,"overtime_after_hours":s.overtime_after_hours,"employees":[{"id":e.id,"name":e.name,"phone":e.phone,"role":e.role} for e in db.query(Employee).filter(Employee.active==True).order_by(Employee.name).all()],"projects":[{"id":p.id,"name":p.name,"client":p.client,"event_date":p.event_date.isoformat() if p.event_date else None,"start_time":p.start_time,"end_time":p.end_time,"location":p.location,"status":p.status,"budget_hours":p.budget_hours,"notes":p.notes} for p in db.query(Project).order_by(Project.id.desc()).all()],"location":{"name":loc.name,"lat":loc.lat,"lon":loc.lon,"radius_m":loc.radius_m}}
+@app.put("/api/settings")
+def update_settings(payload:dict):
+    with SessionLocal() as db:
+        s=db.query(CompanySettings).first();loc=db.query(Location).first()
+        for k in ["company_name","timezone","work_start","work_end","break_minutes","overtime_after_hours"]:
+            if k in payload:setattr(s,k,payload[k])
+        for k in ["name","lat","lon","radius_m"]:
+            if k in payload.get("office",{}):setattr(loc,k,payload["office"][k])
+        db.commit();return {"ok":True}
+@app.get("/api/employees")
+def employees():
+    with SessionLocal() as db:return [{"id":e.id,"name":e.name,"phone":e.phone,"role":e.role,"active":e.active} for e in db.query(Employee).order_by(Employee.name).all()]
+@app.post("/api/employees")
+def add_employee(x:EmployeeIn):
+    with SessionLocal() as db:e=Employee(**x.model_dump());db.add(e);db.commit();db.refresh(e);return {"id":e.id,"name":e.name}
+@app.patch("/api/employees/{eid}")
+def update_employee(eid:int,payload:dict):
+    with SessionLocal() as db:
+        e=db.get(Employee,eid)
+        if not e:raise HTTPException(404,"Employee not found")
+        for k in ["name","phone","role","active"]:
+            if k in payload:setattr(e,k,payload[k])
+        db.commit();return {"ok":True}
+@app.get("/api/attendance/today")
+def attendance_today():
+    d=date.today();start=datetime.combine(d,datetime.min.time());end=datetime.combine(d,datetime.max.time())
+    with SessionLocal() as db:
+        out=[]
+        for e in db.query(Employee).filter(Employee.active==True).order_by(Employee.name).all():
+            a=db.query(Attendance).filter(Attendance.employee_id==e.id,Attendance.clock_in>=start,Attendance.clock_in<=end).order_by(Attendance.id.desc()).first();gross=br=0
+            if a:
+                gross=((a.clock_out or now())-a.clock_in).total_seconds()/3600;br=sum(((b.ended_at or now())-b.started_at).total_seconds() for b in db.query(Break).filter(Break.attendance_id==a.id).all())/3600
+            out.append({"employee_id":e.id,"name":e.name,"clock_in":a.clock_in.isoformat() if a else None,"clock_out":a.clock_out.isoformat() if a and a.clock_out else None,"working":bool(a and not a.clock_out),"verified":bool(a and a.verified),"source":a.source if a else None,"total_hours":round(gross,2),"break_hours":round(br,2),"effective_hours":round(max(gross-br,0),2)})
+        return out
+def validate_geofence(g,loc):
+    d=dist_m(g.lat,g.lon,loc.lat,loc.lon);allow=min(max(g.accuracy or 0,0),30)
+    if d>loc.radius_m+allow:raise HTTPException(400,f"Outside geofence: {d:.0f}m from {loc.name}; strict radius {loc.radius_m:.0f}m")
+    return d
+@app.post("/api/attendance/{eid}/clock-in")
+def clock_in(eid:int,g:GPS):
+    with SessionLocal() as db:
+        e=db.get(Employee,eid);loc=db.query(Location).filter(Location.active==True).first()
+        if not e:raise HTTPException(404,"Employee not found")
+        if current_att(db,eid):raise HTTPException(400,"Already clocked in")
+        d=validate_geofence(g,loc);a=Attendance(employee_id=eid,clock_in=now(),in_lat=g.lat,in_lon=g.lon,in_accuracy=g.accuracy,verified=True,source="web");db.add(a);db.commit();db.refresh(a);return {"ok":True,"attendance_id":a.id,"clock_in":a.clock_in.isoformat(),"distance_m":round(d,1),"accuracy_m":g.accuracy,"verified":True}
+@app.post("/api/attendance/{eid}/clock-out")
+def clock_out(eid:int,g:GPS):
+    with SessionLocal() as db:
+        e=db.get(Employee,eid);a=current_att(db,eid);loc=db.query(Location).filter(Location.active==True).first()
+        if not e or not a:raise HTTPException(400,"No active attendance")
+        d=validate_geofence(g,loc);a.clock_out=now();a.out_lat=g.lat;a.out_lon=g.lon;a.out_accuracy=g.accuracy;db.commit();return {"ok":True,"clock_out":a.clock_out.isoformat(),"distance_m":round(d,1)}
+@app.post("/api/attendance/{eid}/break-start")
+def break_start(eid:int):
+    with SessionLocal() as db:
+        a=current_att(db,eid)
+        if not a:raise HTTPException(400,"Clock in first")
+        if active_break(db,a.id):raise HTTPException(400,"Break already active")
+        b=Break(attendance_id=a.id,started_at=now());db.add(b);db.commit();return {"ok":True,"started_at":b.started_at.isoformat()}
+@app.post("/api/attendance/{eid}/break-end")
+def break_end(eid:int):
+    with SessionLocal() as db:
+        a=current_att(db,eid);b=active_break(db,a.id) if a else None
+        if not a or not b:raise HTTPException(400,"No active break")
+        b.ended_at=now();db.commit();return {"ok":True,"ended_at":b.ended_at.isoformat()}
+@app.post("/api/attendance/{eid}/amend")
+def amend(eid:int,payload:AttendanceEdit):
+    with SessionLocal() as db:
+        a=db.query(Attendance).filter(Attendance.employee_id==eid).order_by(Attendance.id.desc()).first()
+        if not a:raise HTTPException(404,"Attendance not found")
+        if payload.clock_in:a.clock_in=payload.clock_in
+        if payload.clock_out:a.clock_out=payload.clock_out
+        db.add(SystemEvent(kind="amendment",message=f"Employee {eid}: {payload.note}"));db.commit();return {"ok":True}
+@app.get("/api/projects")
+def projects():
+    with SessionLocal() as db:return [{"id":p.id,"name":p.name,"client":p.client,"event_date":p.event_date.isoformat() if p.event_date else None,"start_time":p.start_time,"end_time":p.end_time,"location":p.location,"status":p.status,"budget_hours":p.budget_hours,"notes":p.notes} for p in db.query(Project).order_by(Project.id.desc()).all()]
+@app.post("/api/projects")
+def add_project(x:ProjectIn):
+    with SessionLocal() as db:p=Project(**x.model_dump());db.add(p);db.commit();db.refresh(p);return {"id":p.id,"name":p.name}
+@app.patch("/api/projects/{pid}")
+def update_project(pid:int,payload:dict):
+    with SessionLocal() as db:
+        p=db.get(Project,pid)
+        if not p:raise HTTPException(404,"Project not found")
+        for k in ["name","client","event_date","start_time","end_time","location","status","budget_hours","notes"]:
+            if k in payload:setattr(p,k,payload[k])
+        db.commit();return {"ok":True}
+@app.get("/api/time/active/{eid}")
+def active_time(eid:int):
+    with SessionLocal() as db:
+        t=db.query(TimeEntry).filter(TimeEntry.employee_id==eid,TimeEntry.ended_at==None).first()
+        if not t:return None
+        p=db.get(Project,t.project_id);return {"id":t.id,"project_id":t.project_id,"project":p.name if p else "Unknown","task":t.task,"started_at":t.started_at.isoformat(),"billable":t.billable}
+@app.post("/api/time/start")
+def start_time(x:TimeStart):
+    with SessionLocal() as db:
+        if not current_att(db,x.employee_id):raise HTTPException(400,"Clock in before starting project time")
+        if db.query(TimeEntry).filter(TimeEntry.employee_id==x.employee_id,TimeEntry.ended_at==None).first():raise HTTPException(400,"Already tracking a project")
+        p=db.get(Project,x.project_id)
+        if not p:raise HTTPException(404,"Project not found")
+        t=TimeEntry(**x.model_dump(),started_at=now());db.add(t);db.commit();db.refresh(t);return {"ok":True,"id":t.id}
+@app.post("/api/time/{tid}/stop")
+def stop_time(tid:int):
+    with SessionLocal() as db:
+        t=db.get(TimeEntry,tid)
+        if not t or t.ended_at:raise HTTPException(404,"Active time entry not found")
+        t.ended_at=now();db.commit();return {"ok":True}
+@app.get("/api/timesheet")
+def timesheet(employee_id:int=1,days:int=31):
+    since=now()-timedelta(days=max(days,1));out=[]
+    with SessionLocal() as db:
+        for t in db.query(TimeEntry).filter(TimeEntry.employee_id==employee_id,TimeEntry.started_at>=since).order_by(TimeEntry.started_at.desc()).limit(300).all():
+            p=db.get(Project,t.project_id);sec=((t.ended_at or now())-t.started_at).total_seconds();out.append({"id":t.id,"project":p.name if p else "Unknown","task":t.task,"started_at":t.started_at.isoformat(),"ended_at":t.ended_at.isoformat() if t.ended_at else None,"hours":round(sec/3600,2),"active":t.ended_at is None,"billable":t.billable})
+        return out
+@app.get("/api/tasks")
+def tasks(status:str|None=None):
+    with SessionLocal() as db:
+        q=db.query(Task).order_by(Task.id.desc())
+        if status:q=q.filter(Task.status==status)
+        out=[]
+        for t in q.limit(300).all():
+            p=db.get(Project,t.project_id);e=db.get(Employee,t.assignee_id) if t.assignee_id else None;out.append({"id":t.id,"title":t.title,"description":t.description,"project_id":t.project_id,"project":p.name if p else "","assignee_id":t.assignee_id,"assignee":e.name if e else "","priority":t.priority,"status":t.status,"due_date":t.due_date.isoformat() if t.due_date else None})
+        return out
+@app.post("/api/tasks")
+def create_task(x:TaskIn):
+    with SessionLocal() as db:t=Task(**x.model_dump());db.add(t);db.commit();db.refresh(t);return {"id":t.id}
+@app.patch("/api/tasks/{tid}")
+def update_task(tid:int,payload:dict):
+    with SessionLocal() as db:
+        t=db.get(Task,tid)
+        if not t:raise HTTPException(404,"Task not found")
+        for k in ["title","description","project_id","assignee_id","priority","status","due_date"]:
+            if k in payload:setattr(t,k,payload[k])
+        db.commit();return {"ok":True}
+@app.get("/api/leaves")
+def leaves(status:str|None=None):
+    with SessionLocal() as db:
+        q=db.query(Leave).order_by(Leave.id.desc())
+        if status:q=q.filter(Leave.status==status)
+        return [{"id":l.id,"employee_id":l.employee_id,"employee":db.get(Employee,l.employee_id).name if db.get(Employee,l.employee_id) else "","start_date":l.start_date.isoformat(),"end_date":l.end_date.isoformat(),"reason":l.reason,"leave_type":l.leave_type,"status":l.status,"approved_by":l.approved_by} for l in q.limit(300).all()]
+@app.post("/api/leaves")
+def leave(x:LeaveIn):
+    if x.end_date<x.start_date:raise HTTPException(400,"End date must be after start date")
+    with SessionLocal() as db:l=Leave(**x.model_dump());db.add(l);db.commit();db.refresh(l);return {"id":l.id,"status":l.status}
+@app.patch("/api/leaves/{lid}")
+def update_leave(lid:int,payload:dict):
+    with SessionLocal() as db:
+        l=db.get(Leave,lid)
+        if not l:raise HTTPException(404,"Leave not found")
+        if payload.get("status"):l.status=payload["status"];l.approved_by=payload.get("approved_by","Admin")
+        db.commit();return {"ok":True}
+@app.get("/api/holidays")
+def holidays():
+    with SessionLocal() as db:return [{"id":h.id,"date":h.holiday_date.isoformat(),"name":h.name} for h in db.query(Holiday).order_by(Holiday.holiday_date).all()]
+@app.post("/api/holidays")
+def add_holiday(payload:dict):
+    with SessionLocal() as db:h=Holiday(holiday_date=date.fromisoformat(payload["date"]),name=payload["name"]);db.add(h);db.commit();return {"ok":True}
+@app.get("/api/report/summary")
+def report_summary(days:int=30):
+    start=datetime.combine(date.today()-timedelta(days=max(days,1)-1),datetime.min.time());out=[]
+    with SessionLocal() as db:
+        for e in db.query(Employee).filter(Employee.active==True).all():
+            hours=ot=0;records=db.query(Attendance).filter(Attendance.employee_id==e.id,Attendance.clock_in>=start).all()
+            for a in records:
+                gross=((a.clock_out or now())-a.clock_in).total_seconds()/3600;br=sum(((b.ended_at or now())-b.started_at).total_seconds() for b in db.query(Break).filter(Break.attendance_id==a.id).all())/3600;eff=max(gross-br,0);hours+=eff;ot+=max(eff-8,0)
+            out.append({"employee_id":e.id,"employee":e.name,"days_present":len(records),"hours":round(hours,2),"overtime":round(ot,2)})
+        return out
+try:
+    from .whatsapp import send_text,send_buttons,extract_messages,menu_text,configured as whatsapp_configured,normalize_phone as wa_normalize_phone
+except ImportError:
+    from whatsapp import send_text,send_buttons,extract_messages,menu_text,configured as whatsapp_configured,normalize_phone as wa_normalize_phone
+def wa_employee(db,phone):
+    phone=wa_normalize_phone(phone)
+    for e in db.query(Employee).filter(Employee.active==True).all():
+        if phone and wa_normalize_phone(e.phone)==phone:return e
+    return None
+async def handle_whatsapp_message(msg):
+    sender=wa_normalize_phone(msg.get("from",""));text=(msg.get("text") or "").strip().lower();location=msg.get("location")
+    with SessionLocal() as db:
+        e=wa_employee(db,sender);owner=wa_normalize_phone(os.getenv("NESMA_OWNER_PHONE",""));is_owner=bool(owner and sender==owner);session=db.query(WhatsAppSession).filter(WhatsAppSession.phone==sender).first()
+        if not session:session=WhatsAppSession(phone=sender,pending_action="");db.add(session);db.commit();db.refresh(session)
+        if location:
+            if not e:return await send_text(sender,"❌ Number not registered with NESMA Workforce.")
+            loc=db.query(Location).filter(Location.active==True).first();d=dist_m(float(location["lat"]),float(location["lon"]),loc.lat,loc.lon)
+            if d>loc.radius_m:return await send_text(sender,f"❌ Location rejected. You are about {d:.0f}m away. Allowed radius: {loc.radius_m:.0f}m.")
+            if session.pending_action=="clock_out":
+                a=current_att(db,e.id)
+                if not a:return await send_text(sender,"⚠️ You are not clocked in.")
+                a.clock_out=now();a.out_lat=float(location["lat"]);a.out_lon=float(location["lon"]);a.source="whatsapp";session.pending_action="";db.commit();return await send_text(sender,f"🔴 *Clock-out successful*\n{e.name}\n📍 {loc.name}\n📏 {d:.0f}m")
+            if current_att(db,e.id):return await send_text(sender,"⚠️ You are already clocked in.")
+            a=Attendance(employee_id=e.id,clock_in=now(),in_lat=float(location["lat"]),in_lon=float(location["lon"]),verified=True,source="whatsapp");session.pending_action="";db.add(a);db.commit();return await send_text(sender,f"✅ *Clock-in successful*\n{e.name}\n📍 {loc.name}\n📏 {d:.0f}m")
+        if text in {"hi","hello","menu","start","help","home"}:return await send_text(sender,menu_text())
+        if text in {"clock in","clockin","in"}:
+            if not e:return await send_text(sender,"❌ Number not registered.")
+            if current_att(db,e.id):return await send_text(sender,"⚠️ Already clocked in.")
+            session.pending_action="clock_in";db.commit();return await send_text(sender,"📍 Share your current WhatsApp location to clock in.")
+        if text in {"clock out","clockout","out"}:
+            if not e:return await send_text(sender,"❌ Number not registered.")
+            if not current_att(db,e.id):return await send_text(sender,"⚠️ You are not clocked in.")
+            session.pending_action="clock_out";db.commit();return await send_text(sender,"📍 Share your current location to complete clock-out.")
+        if text in {"break","start break"}:
+            if not e:return await send_text(sender,"❌ Number not registered.")
+            a=current_att(db,e.id)
+            if not a:return await send_text(sender,"⚠️ Clock in first.")
+            b=active_break(db,a.id)
+            if b:b.ended_at=now();db.commit();return await send_text(sender,"▶️ Break ended.")
+            db.add(Break(attendance_id=a.id,started_at=now()));db.commit();return await send_text(sender,"☕ Break started. Send *break* again to end it.")
+        if text in {"today","attendance","status"}:
+            target=e if e else None
+            if not e and not is_owner:return await send_text(sender,"❌ Number not registered.")
+            d=date.today();start=datetime.combine(d,datetime.min.time());end=datetime.combine(d,datetime.max.time());emps=[target] if target else db.query(Employee).filter(Employee.active==True).all();lines=[]
+            for x in emps:
+                a=db.query(Attendance).filter(Attendance.employee_id==x.id,Attendance.clock_in>=start,Attendance.clock_in<=end).order_by(Attendance.id.desc()).first()
+                if a:lines.append(f"• {x.name}: {'🟢 Working' if not a.clock_out else '⚪ Finished'} — {a.clock_in.strftime('%I:%M %p')}")
+            return await send_text(sender,"📊 *NESMA Attendance*\n\n"+("\n".join(lines) or "No attendance recorded today."))
+        if text in {"projects","project"}:
+            ps=db.query(Project).filter(Project.status=="active").order_by(Project.id.desc()).limit(10).all();return await send_text(sender,"🎪 *Active projects*\n\n"+("\n".join("• "+p.name for p in ps) or "No active projects."))
+        if text.startswith("leave") and e:
+            parts=text.split(maxsplit=3)
+            if len(parts)>=4:
+                try:
+                    sd,ed=date.fromisoformat(parts[1]),date.fromisoformat(parts[2]);
+                    if ed<sd:raise ValueError
+                    db.add(Leave(employee_id=e.id,start_date=sd,end_date=ed,reason=parts[3]));db.commit();return await send_text(sender,f"🏖️ Leave submitted: {sd} → {ed}. Pending approval.")
+                except ValueError:pass
+            return await send_text(sender,"🏖️ Use: leave YYYY-MM-DD YYYY-MM-DD reason")
+        if is_owner and text in {"health","system","office"}:return await send_text(sender,"🟢 NESMA Workforce is online. WhatsApp: "+("Connected" if whatsapp_configured() else "Mock mode"))
+        return await send_text(sender,"I didn't understand that. Send *menu*.")
+@app.get("/api/whatsapp/webhook")
+def whatsapp_verify(hub_mode:str|None=Query(None,alias="hub.mode"),hub_challenge:str|None=Query(None,alias="hub.challenge"),hub_verify_token:str|None=Query(None,alias="hub.verify_token")):
+    if hub_mode=="subscribe" and hub_verify_token==os.getenv("META_WHATSAPP_VERIFY_TOKEN","nesma-verify-change-me").strip():return PlainTextResponse(hub_challenge or "")
+    raise HTTPException(403,"WhatsApp verification failed")
+@app.post("/api/whatsapp/webhook")
+async def whatsapp_webhook(request:Request):
+    payload=await request.json();results=[]
+    for msg in extract_messages(payload):
+        try:results.append(await handle_whatsapp_message(msg))
+        except Exception as exc:results.append({"ok":False,"error":str(exc)})
+    return JSONResponse({"ok":True,"received":len(results),"results":results})
+@app.get("/api/whatsapp/status")
+def whatsapp_status():return {"configured":whatsapp_configured(),"phone_number_id_set":bool(os.getenv("META_WHATSAPP_PHONE_NUMBER_ID")),"token_set":bool(os.getenv("META_WHATSAPP_TOKEN")),"verify_token_set":bool(os.getenv("META_WHATSAPP_VERIFY_TOKEN")),"owner_phone_set":bool(os.getenv("NESMA_OWNER_PHONE")),"webhook":"/api/whatsapp/webhook"}
+@app.get("/api/events")
+def events():
+    with SessionLocal() as db:return [{"id":x.id,"kind":x.kind,"message":x.message,"created_at":x.created_at.isoformat()} for x in db.query(SystemEvent).order_by(SystemEvent.id.desc()).limit(150).all()]
