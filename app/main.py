@@ -94,7 +94,7 @@ async def auth_middleware(request:Request,call_next):
     request.state.user=claims
     if claims.get("role")=="employee":
         method=request.method.upper()
-        admin=path.startswith(ADMIN_PREFIX) or (path.startswith("/api/projects") and method!="GET") or (path.startswith("/api/tasks") and method!="GET") or (path.startswith("/api/leaves/") and method=="PATCH")
+        admin=path.startswith(ADMIN_PREFIX) or (path.startswith("/api/projects") and method!="GET") or (path.startswith("/api/tasks") and method=="POST") or (path.startswith("/api/tasks/") and method=="DELETE") or (path.startswith("/api/leaves/") and method=="PATCH")
         if admin:return JSONResponse({"detail":"Admin access required"},status_code=403)
         parts=path.strip("/").split("/")
         if len(parts)>=3 and parts[1]=="attendance":
@@ -159,7 +159,7 @@ def my_summary(request:Request):
     d=date.today();start=datetime.combine(d,datetime.min.time());end=datetime.combine(d,datetime.max.time())
     with SessionLocal() as db:
         e=db.get(Employee,eid);a=db.query(Attendance).filter(Attendance.employee_id==eid,Attendance.clock_in>=start,Attendance.clock_in<=end).order_by(Attendance.id.desc()).first()
-        return {"employee_id":eid,"name":e.name,"clock_in":a.clock_in.isoformat() if a else None,"clock_out":a.clock_out.isoformat() if a and a.clock_out else None,"working":bool(a and not a.clock_out),"verified":bool(a and a.verified)}
+        return {"employee_id":eid,"name":e.name,"clock_in":a.clock_in.isoformat() if a else None,"clock_out":a.clock_out.isoformat() if a and a.clock_out else None,"working":bool(a and not a.clock_out),"verified":bool(a and a.verified),"break_active":bool(a and active_break(db,a.id))}
 @app.get("/api/employees")
 def employees():
     with SessionLocal() as db:return [{"id":e.id,"name":e.name,"phone":e.phone,"role":e.role,"active":e.active} for e in db.query(Employee).order_by(Employee.name).all()]
@@ -270,9 +270,10 @@ def timesheet(employee_id:int=1,days:int=31):
             p=db.get(Project,t.project_id);sec=((t.ended_at or now())-t.started_at).total_seconds();out.append({"id":t.id,"project":p.name if p else "Unknown","task":t.task,"started_at":t.started_at.isoformat(),"ended_at":t.ended_at.isoformat() if t.ended_at else None,"hours":round(sec/3600,2),"active":t.ended_at is None,"billable":t.billable})
         return out
 @app.get("/api/tasks")
-def tasks(status:str|None=None):
+def tasks(request:Request,status:str|None=None):
     with SessionLocal() as db:
         q=db.query(Task).order_by(Task.id.desc())
+        if request.state.user.get("role")=="employee": q=q.filter(Task.assignee_id==request.state.user.get("employee_id"))
         if status:q=q.filter(Task.status==status)
         out=[]
         for t in q.limit(300).all():
@@ -282,11 +283,13 @@ def tasks(status:str|None=None):
 def create_task(x:TaskIn):
     with SessionLocal() as db:t=Task(**x.model_dump());db.add(t);db.commit();db.refresh(t);return {"id":t.id}
 @app.patch("/api/tasks/{tid}")
-def update_task(tid:int,payload:dict):
+def update_task(tid:int,payload:dict,request:Request):
     with SessionLocal() as db:
         t=db.get(Task,tid)
         if not t:raise HTTPException(404,"Task not found")
-        for k in ["title","description","project_id","assignee_id","priority","status","due_date"]:
+        if request.state.user.get("role")=="employee" and t.assignee_id!=request.state.user.get("employee_id"): raise HTTPException(403,"You can only update your own tasks")
+        allowed=["status"] if request.state.user.get("role")=="employee" else ["title","description","project_id","assignee_id","priority","status","due_date"]
+        for k in allowed:
             if k in payload:setattr(t,k,payload[k])
         db.commit();return {"ok":True}
 @app.get("/api/leaves")
@@ -296,8 +299,9 @@ def leaves(status:str|None=None):
         if status:q=q.filter(Leave.status==status)
         return [{"id":l.id,"employee_id":l.employee_id,"employee":db.get(Employee,l.employee_id).name if db.get(Employee,l.employee_id) else "","start_date":l.start_date.isoformat(),"end_date":l.end_date.isoformat(),"reason":l.reason,"leave_type":l.leave_type,"status":l.status,"approved_by":l.approved_by} for l in q.limit(300).all()]
 @app.post("/api/leaves")
-def leave(x:LeaveIn):
+def leave(x:LeaveIn,request:Request):
     if x.end_date<x.start_date:raise HTTPException(400,"End date must be after start date")
+    if request.state.user.get("role")=="employee": x.employee_id=int(request.state.user.get("employee_id") or 0)
     with SessionLocal() as db:l=Leave(**x.model_dump());db.add(l);db.commit();db.refresh(l);return {"id":l.id,"status":l.status}
 @app.patch("/api/leaves/{lid}")
 def update_leave(lid:int,payload:dict):
