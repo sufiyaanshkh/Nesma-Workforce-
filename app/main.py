@@ -1,1 +1,1 @@
-PLACEHOLDER
+"""NESMA Workforce API."""
