@@ -159,7 +159,7 @@ def my_summary(request:Request):
     d=date.today();start=datetime.combine(d,datetime.min.time());end=datetime.combine(d,datetime.max.time())
     with SessionLocal() as db:
         e=db.get(Employee,eid);a=db.query(Attendance).filter(Attendance.employee_id==eid,Attendance.clock_in>=start,Attendance.clock_in<=end).order_by(Attendance.id.desc()).first()
-        return {"employee_id":eid,"name":e.name,"clock_in":a.clock_in.isoformat() if a else None,"clock_out":a.clock_out.isoformat() if a and a.clock_out else None,"working":bool(a and not a.clock_out),"verified":bool(a and a.verified)}
+        return {"employee_id":eid,"name":e.name,"clock_in":a.clock_in.isoformat() if a else None,"clock_out":a.clock_out.isoformat() if a and a.clock_out else None,"working":bool(a and not a.clock_out),"verified":bool(a and a.verified),"break_active":bool(a and active_break(db,a.id))}
 @app.get("/api/employees")
 def employees():
     with SessionLocal() as db:return [{"id":e.id,"name":e.name,"phone":e.phone,"role":e.role,"active":e.active} for e in db.query(Employee).order_by(Employee.name).all()]
