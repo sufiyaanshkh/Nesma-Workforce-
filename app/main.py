@@ -96,6 +96,13 @@ async def auth_middleware(request:Request,call_next):
         method=request.method.upper()
         admin=path.startswith(ADMIN_PREFIX) or (path.startswith("/api/projects") and method!="GET") or (path.startswith("/api/tasks") and method!="GET") or (path.startswith("/api/leaves/") and method=="PATCH")
         if admin:return JSONResponse({"detail":"Admin access required"},status_code=403)
+        parts=path.strip("/").split("/")
+        if len(parts)>=3 and parts[1]=="attendance":
+            try:
+                if int(parts[2])!=int(claims.get("employee_id") or 0):return JSONResponse({"detail":"Employee access restricted"},status_code=403)
+            except ValueError: pass
+        if path.startswith("/api/timesheet") and request.query_params.get("employee_id") and int(request.query_params["employee_id"])!=int(claims.get("employee_id") or 0):
+            return JSONResponse({"detail":"Employee access restricted"},status_code=403)
     return await call_next(request)
 @app.post("/api/auth/login")
 def login(payload:dict):
