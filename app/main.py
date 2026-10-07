@@ -282,17 +282,58 @@ def amend(eid:int,payload:AttendanceEdit):
         db.add(SystemEvent(kind="amendment",message=f"Employee {eid}: {payload.note}"));db.commit();return {"ok":True}
 @app.get("/api/projects")
 def projects():
-    with SessionLocal() as db:return [{"id":p.id,"name":p.name,"client":p.client,"event_date":p.event_date.isoformat() if p.event_date else None,"start_time":p.start_time,"end_time":p.end_time,"location":p.location,"status":p.status,"budget_hours":p.budget_hours,"notes":p.notes} for p in db.query(Project).order_by(Project.id.desc()).all()]
+    with SessionLocal() as db:
+        return [{"id":p.id,"name":p.name,"client":p.client,"project_type":p.project_type,"event_type":p.event_type,"event_date":p.event_date.isoformat() if p.event_date else None,"start_time":p.start_time,"end_time":p.end_time,"venue":p.venue,"setup_datetime":p.setup_datetime,"dismantle_datetime":p.dismantle_datetime,"location":p.location,"crew":p.crew,"equipment":p.equipment,"led_required":p.led_required,"transportation":p.transportation,"stand":p.stand,"checklist":p.checklist,"event_status":p.event_status,"status":p.status,"budget_hours":p.budget_hours,"notes":p.notes} for p in db.query(Project).order_by(Project.id.desc()).all()]
 @app.post("/api/projects")
 def add_project(x:ProjectIn):
-    with SessionLocal() as db:p=Project(**x.model_dump());db.add(p);db.commit();db.refresh(p);return {"id":p.id,"name":p.name}
+    with SessionLocal() as db:
+        p=Project(**x.model_dump());db.add(p);db.commit();db.refresh(p);return {"id":p.id,"name":p.name}
 @app.patch("/api/projects/{pid}")
 def update_project(pid:int,payload:dict):
     with SessionLocal() as db:
         p=db.get(Project,pid)
         if not p:raise HTTPException(404,"Project not found")
-        for k in ["name","client","event_date","start_time","end_time","location","status","budget_hours","notes"]:
+        for k in ["name","client","project_type","event_type","event_date","start_time","end_time","venue","setup_datetime","dismantle_datetime","location","crew","equipment","led_required","transportation","stand","checklist","event_status","status","budget_hours","notes"]:
             if k in payload:setattr(p,k,payload[k])
+        db.commit();return {"ok":True}
+@app.get("/api/inventory")
+def inventory():
+    with SessionLocal() as db:
+        return [{"id":i.id,"name":i.name,"category":i.category,"unit":i.unit,"available_qty":i.available_qty,"reorder_level":i.reorder_level,"notes":i.notes,"low_stock":i.available_qty<=i.reorder_level} for i in db.query(InventoryItem).filter(InventoryItem.active==True).order_by(InventoryItem.category,InventoryItem.name).all()]
+@app.post("/api/inventory")
+def add_inventory(payload:dict):
+    with SessionLocal() as db:
+        i=InventoryItem(name=str(payload.get("name","")).strip(),category=str(payload.get("category","General")),unit=str(payload.get("unit","nos")),available_qty=float(payload.get("available_qty",0)),reorder_level=float(payload.get("reorder_level",0)),notes=str(payload.get("notes","")))
+        if not i.name:raise HTTPException(400,"Inventory name is required")
+        db.add(i);db.commit();db.refresh(i);return {"id":i.id}
+@app.patch("/api/inventory/{iid}")
+def update_inventory(iid:int,payload:dict):
+    with SessionLocal() as db:
+        i=db.get(InventoryItem,iid)
+        if not i:raise HTTPException(404,"Inventory item not found")
+        for k in ["name","category","unit","available_qty","reorder_level","notes","active"]:
+            if k in payload:setattr(i,k,payload[k])
+        db.commit();return {"ok":True}
+@app.get("/api/projects/{pid}/inventory")
+def project_inventory(pid:int):
+    with SessionLocal() as db:
+        out=[]
+        for r in db.query(EventInventory).filter(EventInventory.project_id==pid).all():
+            i=db.get(InventoryItem,r.item_id)
+            out.append({"id":r.id,"item_id":r.item_id,"name":i.name if i else "Unknown","unit":i.unit if i else "nos","issued_qty":r.issued_qty,"returned_qty":r.returned_qty,"issued_checked":r.issued_checked,"returned_checked":r.returned_checked})
+        return out
+@app.put("/api/projects/{pid}/inventory")
+def save_project_inventory(pid:int,payload:list):
+    with SessionLocal() as db:
+        if not db.get(Project,pid):raise HTTPException(404,"Project not found")
+        for r in db.query(EventInventory).filter(EventInventory.project_id==pid).all():db.delete(r)
+        db.flush()
+        for x in payload:
+            item=db.get(InventoryItem,int(x.get("item_id",0)))
+            if not item:continue
+            qty=max(float(x.get("issued_qty",0)),0)
+            if qty>item.available_qty:raise HTTPException(400,f"Only {item.available_qty:g} {item.unit} of {item.name} available")
+            db.add(EventInventory(project_id=pid,item_id=item.id,issued_qty=qty,returned_qty=max(float(x.get("returned_qty",0)),0),issued_checked=bool(x.get("issued_checked",False)),returned_checked=bool(x.get("returned_checked",False))))
         db.commit();return {"ok":True}
 @app.get("/api/time/active/{eid}")
 def active_time(eid:int):
