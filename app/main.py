@@ -121,7 +121,7 @@ def change_password(request:Request,payload:dict):
         u.password_hash=pw_hash(p);db.commit();return {"ok":True}
 
 class GPS(BaseModel): lat:float;lon:float;accuracy:float|None=None
-class EmployeeIn(BaseModel): name:str;phone:str="";role:str="Employee"
+class EmployeeIn(BaseModel): name:str;phone:str="";role:str="Employee";email:str="";password:str="Employee@123"
 class ProjectIn(BaseModel): name:str;client:str="";event_date:date|None=None;start_time:str="";end_time:str="";location:str="";status:str="active";budget_hours:float=0;notes:str=""
 class TimeStart(BaseModel): employee_id:int;project_id:int;task:str="";billable:bool=True
 class LeaveIn(BaseModel): employee_id:int;start_date:date;end_date:date;reason:str="";leave_type:str="Casual"
@@ -158,7 +158,12 @@ def employees():
     with SessionLocal() as db:return [{"id":e.id,"name":e.name,"phone":e.phone,"role":e.role,"active":e.active} for e in db.query(Employee).order_by(Employee.name).all()]
 @app.post("/api/employees")
 def add_employee(x:EmployeeIn):
-    with SessionLocal() as db:e=Employee(**x.model_dump());db.add(e);db.commit();db.refresh(e);return {"id":e.id,"name":e.name}
+    with SessionLocal() as db:
+        e=Employee(name=x.name,phone=x.phone,role=x.role);db.add(e);db.flush()
+        email=(x.email or (x.phone+"@employee.local")).strip().lower()
+        if db.query(User).filter(User.email==email).first():raise HTTPException(400,"Email already exists")
+        db.add(User(email=email,password_hash=pw_hash(x.password),role="employee",employee_id=e.id))
+        db.commit();db.refresh(e);return {"id":e.id,"name":e.name,"email":email}
 @app.patch("/api/employees/{eid}")
 def update_employee(eid:int,payload:dict):
     with SessionLocal() as db:
