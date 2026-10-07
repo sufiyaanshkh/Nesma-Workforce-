@@ -1,0 +1,11 @@
+services:
+  nesma-workforce:
+    build: .
+    container_name: nesma-workforce
+    ports:
+      - "8000:8000"
+    environment:
+      - TZ=Asia/Kolkata
+      # For production, set DATABASE_URL to PostgreSQL, e.g. postgresql+psycopg://...
+    volumes:
+      - ./data:/app/data
