@@ -2,7 +2,7 @@
 from datetime import datetime, timezone, date, timedelta
 from math import radians, sin, cos, asin, sqrt
 from pathlib import Path
-import os
+import os, base64, hashlib, hmac, json, secrets
 from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, PlainTextResponse, JSONResponse
@@ -38,9 +38,29 @@ class Holiday(Base):
     __tablename__="holidays"; id:Mapped[int]=mapped_column(Integer,primary_key=True); holiday_date:Mapped[date]=mapped_column(Date); name:Mapped[str]=mapped_column(String(160))
 class WhatsAppSession(Base):
     __tablename__="whatsapp_sessions"; id:Mapped[int]=mapped_column(Integer,primary_key=True); phone:Mapped[str]=mapped_column(String(40),unique=True); pending_action:Mapped[str]=mapped_column(String(40),default=""); updated_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
+class User(Base):
+    __tablename__="users"; id:Mapped[int]=mapped_column(Integer,primary_key=True); email:Mapped[str]=mapped_column(String(180),unique=True,index=True); password_hash:Mapped[str]=mapped_column(String(300)); role:Mapped[str]=mapped_column(String(20),default="employee"); employee_id:Mapped[int|None]=mapped_column(ForeignKey("employees.id"),nullable=True); active:Mapped[bool]=mapped_column(Boolean,default=True); created_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
 class SystemEvent(Base):
     __tablename__="system_events"; id:Mapped[int]=mapped_column(Integer,primary_key=True); kind:Mapped[str]=mapped_column(String(60)); message:Mapped[str]=mapped_column(Text); created_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
 Base.metadata.create_all(engine)
+AUTH_SECRET=os.getenv("AUTH_SECRET","change-this-secret-before-production").encode()
+def pw_hash(p):
+    salt=secrets.token_hex(16); digest=hashlib.pbkdf2_hmac("sha256",p.encode(),salt.encode(),180000).hex(); return salt+"$"+digest
+def pw_verify(p,h):
+    try:
+        salt,d=h.split("$",1); return hmac.compare_digest(hashlib.pbkdf2_hmac("sha256",p.encode(),salt.encode(),180000).hex(),d)
+    except Exception:return False
+def make_token(u):
+    payload={"uid":u.id,"role":u.role,"employee_id":u.employee_id,"exp":int(datetime.now(timezone.utc).timestamp())+86400}
+    raw=base64.urlsafe_b64encode(json.dumps(payload,separators=(",",":")).encode()).decode().rstrip("=")
+    sig=hmac.new(AUTH_SECRET,raw.encode(),hashlib.sha256).hexdigest(); return raw+"."+sig
+def read_token(tok):
+    try:
+        raw,sig=tok.split(".",1); expected=hmac.new(AUTH_SECRET,raw.encode(),hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig,expected): return None
+        payload=json.loads(base64.urlsafe_b64decode(raw+"="*((4-len(raw)%4)%4)))
+        return payload if payload["exp"]>=int(datetime.now(timezone.utc).timestamp()) else None
+    except Exception:return None
 def now(): return datetime.now(timezone.utc).replace(tzinfo=None)
 def dist_m(a,b,c,d):
     r=6371000;p1,p2=radians(a),radians(c);dp=radians(c-a);dl=radians(d-b);x=sin(dp/2)**2+cos(p1)*cos(p2)*sin(dl/2)**2;return 2*r*asin(sqrt(x))
@@ -49,13 +69,57 @@ def active_break(db,aid): return db.query(Break).filter(Break.attendance_id==aid
 def seed(db):
     if not db.query(CompanySettings).first(): db.add(CompanySettings())
     if not db.query(Employee).first(): db.add(Employee(name="NESMA Employee",role="Event Technician"))
+    db.flush()
+    admin_email=os.getenv("ADMIN_EMAIL","admin@nesma.in").strip().lower()
+    admin_pw=os.getenv("ADMIN_PASSWORD","ChangeMe@123")
+    if not db.query(User).filter(User.email==admin_email).first(): db.add(User(email=admin_email,password_hash=pw_hash(admin_pw),role="admin"))
+    emp=db.query(Employee).order_by(Employee.id).first()
+    if emp and not db.query(User).filter(User.employee_id==emp.id).first(): db.add(User(email="employee@nesma.in",password_hash=pw_hash(os.getenv("EMPLOYEE_PASSWORD","Employee@123")),role="employee",employee_id=emp.id))
     loc=db.query(Location).first()
     if not loc: db.add(Location(name="NESMA Hubli Office",lat=15.3780529,lon=75.1413161,radius_m=50))
     else: loc.name="NESMA Hubli Office";loc.lat=15.3780529;loc.lon=75.1413161;loc.radius_m=50
     if not db.query(Project).first(): db.add(Project(name="Office / General",client="NESMA",location="Hubballi",status="active"))
     db.commit()
 with SessionLocal() as db: seed(db)
-app=FastAPI(title="NESMA Workforce",version="2.0.0");app.mount("/static",StaticFiles(directory=BASE/"static"),name="static")
+app=FastAPI(title="NESMA Workforce",version="3.0.0");app.mount("/static",StaticFiles(directory=BASE/"static"),name="static")
+PUBLIC={"/","/api/health","/api/auth/login","/api/whatsapp/webhook","/api/whatsapp/status"}
+ADMIN_PREFIX=("/api/settings","/api/employees","/api/report","/api/holidays","/api/events")
+@app.middleware("http")
+async def auth_middleware(request:Request,call_next):
+    path=request.url.path
+    if path.startswith("/static/") or path in PUBLIC: return await call_next(request)
+    if not path.startswith("/api/"): return await call_next(request)
+    auth=request.headers.get("Authorization",""); claims=read_token(auth[7:]) if auth.startswith("Bearer ") else None
+    if not claims:return JSONResponse({"detail":"Authentication required"},status_code=401)
+    request.state.user=claims
+    if claims.get("role")=="employee":
+        method=request.method.upper()
+        admin=path.startswith(ADMIN_PREFIX) or (path.startswith("/api/projects") and method!="GET") or (path.startswith("/api/tasks") and method!="GET") or (path.startswith("/api/leaves/") and method=="PATCH")
+        if admin:return JSONResponse({"detail":"Admin access required"},status_code=403)
+    return await call_next(request)
+@app.post("/api/auth/login")
+def login(payload:dict):
+    email=str(payload.get("email","")).strip().lower(); password=str(payload.get("password",""))
+    with SessionLocal() as db:
+        u=db.query(User).filter(User.email==email,User.active==True).first()
+        if not u or not pw_verify(password,u.password_hash):raise HTTPException(401,"Invalid email or password")
+        e=db.get(Employee,u.employee_id) if u.employee_id else None
+        return {"token":make_token(u),"user":{"id":u.id,"email":u.email,"role":u.role,"employee_id":u.employee_id,"employee_name":e.name if e else "Administrator"}}
+@app.get("/api/auth/me")
+def me(request:Request):
+    c=request.state.user
+    with SessionLocal() as db:
+        u=db.get(User,c["uid"]); e=db.get(Employee,u.employee_id) if u and u.employee_id else None
+        return {"id":u.id,"email":u.email,"role":u.role,"employee_id":u.employee_id,"employee_name":e.name if e else "Administrator"}
+@app.post("/api/auth/change-password")
+def change_password(request:Request,payload:dict):
+    with SessionLocal() as db:
+        u=db.get(User,request.state.user["uid"])
+        if not u or not pw_verify(str(payload.get("current","")),u.password_hash):raise HTTPException(400,"Current password is incorrect")
+        p=str(payload.get("new",""))
+        if len(p)<8:raise HTTPException(400,"New password must be at least 8 characters")
+        u.password_hash=pw_hash(p);db.commit();return {"ok":True}
+
 class GPS(BaseModel): lat:float;lon:float;accuracy:float|None=None
 class EmployeeIn(BaseModel): name:str;phone:str="";role:str="Employee"
 class ProjectIn(BaseModel): name:str;client:str="";event_date:date|None=None;start_time:str="";end_time:str="";location:str="";status:str="active";budget_hours:float=0;notes:str=""
@@ -81,6 +145,14 @@ def update_settings(payload:dict):
         for k in ["name","lat","lon","radius_m"]:
             if k in payload.get("office",{}):setattr(loc,k,payload["office"][k])
         db.commit();return {"ok":True}
+@app.get("/api/me/summary")
+def my_summary(request:Request):
+    eid=request.state.user.get("employee_id")
+    if not eid:return {"role":"admin"}
+    d=date.today();start=datetime.combine(d,datetime.min.time());end=datetime.combine(d,datetime.max.time())
+    with SessionLocal() as db:
+        e=db.get(Employee,eid);a=db.query(Attendance).filter(Attendance.employee_id==eid,Attendance.clock_in>=start,Attendance.clock_in<=end).order_by(Attendance.id.desc()).first()
+        return {"employee_id":eid,"name":e.name,"clock_in":a.clock_in.isoformat() if a else None,"clock_out":a.clock_out.isoformat() if a and a.clock_out else None,"working":bool(a and not a.clock_out),"verified":bool(a and a.verified)}
 @app.get("/api/employees")
 def employees():
     with SessionLocal() as db:return [{"id":e.id,"name":e.name,"phone":e.phone,"role":e.role,"active":e.active} for e in db.query(Employee).order_by(Employee.name).all()]
