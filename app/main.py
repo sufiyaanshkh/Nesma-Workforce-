@@ -131,6 +131,9 @@ def seed(db):
     if not loc: db.add(Location(name="NESMA Hubli Office",lat=15.3780529,lon=75.1413161,radius_m=50))
     else: loc.name="NESMA Hubli Office";loc.lat=15.3780529;loc.lon=75.1413161;loc.radius_m=50
     if not db.query(Project).first(): db.add(Project(name="Office / General",client="NESMA",location="Hubballi",status="active"))
+    if not db.query(InventoryItem).first():
+        items=[("LED Panels","LED / Display","panel",52,5),("Processor","LED / Display","nos",1,0),("Stabilizer","Power","nos",1,0),("Wi-Fi cable wire","Cables","box",1,0),("Connecting cables","Cables","set",1,0),("Honeywell cable wire","Cables","meter",20,5),("Nuts","Hardware","nos",0,0),("Plates","Hardware","nos",20,5),("Laptop (Lenovo)","IT","nos",1,0),("Charger wire","IT","nos",1,0),("Extra LED tile","LED / Display","nos",2,1),("Big stand","Staging","nos",2,1),("Plywood","Staging","nos",2,0),("Big ladder frame","Staging","nos",4,1),("Small ladder frame","Staging","nos",2,1),("Patti","Hardware","nos",0,0),("Patti 2","Hardware","nos",0,0),("Measuring tape","Tools","nos",1,0),("Huawei laptop bag","IT","nos",1,0),("Curtain Brown","Staging","piece",1,0),("Stools","Furniture","nos",2,0),("Water can (20 liter)","Utilities","nos",1,0),("Water dispenser","Utilities","nos",1,0),("Tool kit box","Tools","box",1,0),("Cleaning brush","Tools","nos",2,0)]
+        for name,cat,unit,qty,reorder in items: db.add(InventoryItem(name=name,category=cat,unit=unit,available_qty=qty,reorder_level=reorder))
     db.commit()
 with SessionLocal() as db: seed(db)
 app=FastAPI(title="NESMA Workforce",version="3.0.0");app.mount("/static",StaticFiles(directory=BASE/"static"),name="static")
