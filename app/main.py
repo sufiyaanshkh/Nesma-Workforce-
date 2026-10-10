@@ -163,7 +163,8 @@ async def auth_middleware(request:Request,call_next):
         method=request.method.upper()
         allowed_task_create=path=="/api/tasks" and method=="POST" and current["can_create_tasks"]
         allowed_project_create=path=="/api/projects" and method=="POST" and current["can_create_projects"]
-        admin=path.startswith(ADMIN_PREFIX) or (path.startswith("/api/projects") and method!="GET" and not allowed_project_create) or (path.startswith("/api/tasks") and method=="POST" and not allowed_task_create) or (path.startswith("/api/tasks/") and method=="DELETE") or (path.startswith("/api/leaves/") and method=="PATCH")
+        employee_read=path=="/api/employees" and method=="GET" and (current["can_create_tasks"] or current["can_create_projects"])
+        admin=(path.startswith(ADMIN_PREFIX) and not employee_read) or (path.startswith("/api/projects") and method!="GET" and not allowed_project_create) or (path.startswith("/api/tasks") and method=="POST" and not allowed_task_create) or (path.startswith("/api/tasks/") and method=="DELETE") or (path.startswith("/api/leaves/") and method=="PATCH")
         if admin:return JSONResponse({"detail":"You do not have permission to perform this action"},status_code=403)
         parts=path.strip("/").split("/")
         if len(parts)>=3 and parts[1]=="attendance":
@@ -180,7 +181,7 @@ def login(payload:dict):
         u=db.query(User).filter(User.email==email,User.active==True).first()
         if not u or not pw_verify(password,u.password_hash):raise HTTPException(401,"Invalid email or password")
         e=db.get(Employee,u.employee_id) if u.employee_id else None
-        return {"token":make_token(u),"user":{"id":u.id,"email":u.email,"role":u.role,"employee_id":u.employee_id,"employee_name":e.name if e else "Administrator"}}
+        return {"token":make_token(u),"user":{"id":u.id,"email":u.email,"role":u.role,"employee_id":u.employee_id,"employee_name":e.name if e else "Administrator","can_create_tasks":bool(u.can_create_tasks),"can_create_projects":bool(u.can_create_projects)}}
 @app.get("/api/auth/me")
 def me(request:Request):
     c=request.state.user
@@ -230,12 +231,14 @@ def my_summary(request:Request):
         e=db.get(Employee,eid);a=db.query(Attendance).filter(Attendance.employee_id==eid,Attendance.clock_in>=start,Attendance.clock_in<=end).order_by(Attendance.id.desc()).first()
         return {"employee_id":eid,"name":e.name,"clock_in":a.clock_in.isoformat() if a else None,"clock_out":a.clock_out.isoformat() if a and a.clock_out else None,"working":bool(a and not a.clock_out),"verified":bool(a and a.verified),"break_active":bool(a and active_break(db,a.id))}
 @app.get("/api/employees")
-def employees():
+def employees(request:Request):
     with SessionLocal() as db:
         out=[]
         for e in db.query(Employee).order_by(Employee.name).all():
             u=db.query(User).filter(User.employee_id==e.id).first()
-            out.append({"id":e.id,"name":e.name,"phone":e.phone,"role":e.role,"active":e.active,"email":u.email if u else "","can_create_tasks":bool(u.can_create_tasks) if u else False,"can_create_projects":bool(u.can_create_projects) if u else False})
+            item={"id":e.id,"name":e.name,"phone":e.phone,"role":e.role,"active":e.active}
+            if request.state.user.get("role")=="admin":item.update({"email":u.email if u else "","can_create_tasks":bool(u.can_create_tasks) if u else False,"can_create_projects":bool(u.can_create_projects) if u else False})
+            out.append(item)
         return out
 @app.post("/api/employees")
 def add_employee(x:EmployeeIn):
