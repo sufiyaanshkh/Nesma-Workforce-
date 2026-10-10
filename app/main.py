@@ -86,7 +86,7 @@ class Holiday(Base):
 class WhatsAppSession(Base):
     __tablename__="whatsapp_sessions"; id:Mapped[int]=mapped_column(Integer,primary_key=True); phone:Mapped[str]=mapped_column(String(40),unique=True); pending_action:Mapped[str]=mapped_column(String(40),default=""); updated_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
 class User(Base):
-    __tablename__="users"; id:Mapped[int]=mapped_column(Integer,primary_key=True); email:Mapped[str]=mapped_column(String(180),unique=True,index=True); password_hash:Mapped[str]=mapped_column(String(300)); role:Mapped[str]=mapped_column(String(20),default="employee"); employee_id:Mapped[int|None]=mapped_column(ForeignKey("employees.id"),nullable=True); active:Mapped[bool]=mapped_column(Boolean,default=True); created_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
+    __tablename__="users"; id:Mapped[int]=mapped_column(Integer,primary_key=True); email:Mapped[str]=mapped_column(String(180),unique=True,index=True); password_hash:Mapped[str]=mapped_column(String(300)); role:Mapped[str]=mapped_column(String(20),default="employee"); employee_id:Mapped[int|None]=mapped_column(ForeignKey("employees.id"),nullable=True); active:Mapped[bool]=mapped_column(Boolean,default=True); can_create_tasks:Mapped[bool]=mapped_column(Boolean,default=False,nullable=False); can_create_projects:Mapped[bool]=mapped_column(Boolean,default=False,nullable=False); created_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
 class SystemEvent(Base):
     __tablename__="system_events"; id:Mapped[int]=mapped_column(Integer,primary_key=True); kind:Mapped[str]=mapped_column(String(60)); message:Mapped[str]=mapped_column(Text); created_at:Mapped[datetime]=mapped_column(DateTime,default=lambda:datetime.now(timezone.utc))
 Base.metadata.create_all(engine)
@@ -98,6 +98,10 @@ def migrate_schema():
     with engine.begin() as conn:
         for name,definition in additions.items():
             if name not in existing:conn.execute(text("ALTER TABLE projects ADD COLUMN "+name+" "+definition))
+        if "users" in tables:
+            user_columns={x["name"] for x in inspect(engine).get_columns("users")}
+            if "can_create_tasks" not in user_columns:conn.execute(text("ALTER TABLE users ADD COLUMN can_create_tasks BOOLEAN NOT NULL DEFAULT FALSE"))
+            if "can_create_projects" not in user_columns:conn.execute(text("ALTER TABLE users ADD COLUMN can_create_projects BOOLEAN NOT NULL DEFAULT FALSE"))
 migrate_schema()
 AUTH_SECRET=os.getenv("AUTH_SECRET","change-this-secret-before-production").encode()
 def pw_hash(p):
@@ -150,11 +154,17 @@ async def auth_middleware(request:Request,call_next):
     if not path.startswith("/api/"): return await call_next(request)
     auth=request.headers.get("Authorization",""); claims=read_token(auth[7:]) if auth.startswith("Bearer ") else None
     if not claims:return JSONResponse({"detail":"Authentication required"},status_code=401)
-    request.state.user=claims
-    if claims.get("role")=="employee":
+    with SessionLocal() as db:
+        u=db.get(User,int(claims.get("uid") or 0))
+        if not u or not u.active:return JSONResponse({"detail":"Account is inactive or no longer exists"},status_code=401)
+        current={"uid":u.id,"role":u.role,"employee_id":u.employee_id,"can_create_tasks":bool(u.can_create_tasks),"can_create_projects":bool(u.can_create_projects)}
+    request.state.user=current
+    if current.get("role")=="employee":
         method=request.method.upper()
-        admin=path.startswith(ADMIN_PREFIX) or (path.startswith("/api/projects") and method!="GET") or (path.startswith("/api/tasks") and method=="POST") or (path.startswith("/api/tasks/") and method=="DELETE") or (path.startswith("/api/leaves/") and method=="PATCH")
-        if admin:return JSONResponse({"detail":"Admin access required"},status_code=403)
+        allowed_task_create=path=="/api/tasks" and method=="POST" and current["can_create_tasks"]
+        allowed_project_create=path=="/api/projects" and method=="POST" and current["can_create_projects"]
+        admin=path.startswith(ADMIN_PREFIX) or (path.startswith("/api/projects") and method!="GET" and not allowed_project_create) or (path.startswith("/api/tasks") and method=="POST" and not allowed_task_create) or (path.startswith("/api/tasks/") and method=="DELETE") or (path.startswith("/api/leaves/") and method=="PATCH")
+        if admin:return JSONResponse({"detail":"You do not have permission to perform this action"},status_code=403)
         parts=path.strip("/").split("/")
         if len(parts)>=3 and parts[1]=="attendance":
             try:
@@ -176,7 +186,7 @@ def me(request:Request):
     c=request.state.user
     with SessionLocal() as db:
         u=db.get(User,c["uid"]); e=db.get(Employee,u.employee_id) if u and u.employee_id else None
-        return {"id":u.id,"email":u.email,"role":u.role,"employee_id":u.employee_id,"employee_name":e.name if e else "Administrator"}
+        return {"id":u.id,"email":u.email,"role":u.role,"employee_id":u.employee_id,"employee_name":e.name if e else "Administrator","can_create_tasks":bool(u.can_create_tasks),"can_create_projects":bool(u.can_create_projects)}
 @app.post("/api/auth/change-password")
 def change_password(request:Request,payload:dict):
     with SessionLocal() as db:
@@ -187,7 +197,7 @@ def change_password(request:Request,payload:dict):
         u.password_hash=pw_hash(p);db.commit();return {"ok":True}
 
 class GPS(BaseModel): lat:float;lon:float;accuracy:float|None=None
-class EmployeeIn(BaseModel): name:str;phone:str="";role:str="Employee";email:str="";password:str="Employee@123"
+class EmployeeIn(BaseModel): name:str;phone:str="";role:str="Employee";email:str="";password:str="Employee@123";can_create_tasks:bool=False;can_create_projects:bool=False
 class ProjectIn(BaseModel): name:str;client:str="";project_type:str="project";event_type:str="";event_date:date|None=None;start_time:str="";end_time:str="";venue:str="";setup_datetime:str="";dismantle_datetime:str="";location:str="";crew:str="";equipment:str="";led_required:float=0;transportation:str="self";stand:str="self";checklist:str="";event_status:str="planning";status:str="active";budget_hours:float=0;notes:str=""
 class TimeStart(BaseModel): employee_id:int;project_id:int;task:str="";billable:bool=True
 class LeaveIn(BaseModel): employee_id:int;start_date:date;end_date:date;reason:str="";leave_type:str="Casual"
@@ -221,14 +231,19 @@ def my_summary(request:Request):
         return {"employee_id":eid,"name":e.name,"clock_in":a.clock_in.isoformat() if a else None,"clock_out":a.clock_out.isoformat() if a and a.clock_out else None,"working":bool(a and not a.clock_out),"verified":bool(a and a.verified),"break_active":bool(a and active_break(db,a.id))}
 @app.get("/api/employees")
 def employees():
-    with SessionLocal() as db:return [{"id":e.id,"name":e.name,"phone":e.phone,"role":e.role,"active":e.active} for e in db.query(Employee).order_by(Employee.name).all()]
+    with SessionLocal() as db:
+        out=[]
+        for e in db.query(Employee).order_by(Employee.name).all():
+            u=db.query(User).filter(User.employee_id==e.id).first()
+            out.append({"id":e.id,"name":e.name,"phone":e.phone,"role":e.role,"active":e.active,"email":u.email if u else "","can_create_tasks":bool(u.can_create_tasks) if u else False,"can_create_projects":bool(u.can_create_projects) if u else False})
+        return out
 @app.post("/api/employees")
 def add_employee(x:EmployeeIn):
     with SessionLocal() as db:
-        e=Employee(name=x.name,phone=x.phone,role=x.role);db.add(e);db.flush()
         email=(x.email or (x.phone+"@employee.local")).strip().lower()
         if db.query(User).filter(User.email==email).first():raise HTTPException(400,"Email already exists")
-        db.add(User(email=email,password_hash=pw_hash(x.password),role="employee",employee_id=e.id))
+        e=Employee(name=x.name,phone=x.phone,role=x.role);db.add(e);db.flush()
+        db.add(User(email=email,password_hash=pw_hash(x.password),role="employee",employee_id=e.id,can_create_tasks=x.can_create_tasks,can_create_projects=x.can_create_projects))
         db.commit();db.refresh(e);return {"id":e.id,"name":e.name,"email":email}
 @app.patch("/api/employees/{eid}")
 def update_employee(eid:int,payload:dict):
@@ -237,6 +252,11 @@ def update_employee(eid:int,payload:dict):
         if not e:raise HTTPException(404,"Employee not found")
         for k in ["name","phone","role","active"]:
             if k in payload:setattr(e,k,payload[k])
+        u=db.query(User).filter(User.employee_id==eid).first()
+        if u:
+            for k in ["can_create_tasks","can_create_projects"]:
+                if k in payload:setattr(u,k,bool(payload[k]))
+            if "active" in payload:u.active=bool(payload["active"])
         db.commit();return {"ok":True}
 @app.get("/api/attendance/today")
 def attendance_today():
