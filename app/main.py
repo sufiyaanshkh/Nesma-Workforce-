@@ -11,8 +11,11 @@ from sqlalchemy import create_engine, String, Integer, Float, DateTime, Date, Bo
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 BASE=Path(__file__).resolve().parent.parent
-DB_URL=os.getenv("DATABASE_URL",f"sqlite:///{BASE/'nesma.db'}")
+DB_URL=os.getenv("DATABASE_URL",f"sqlite:///{BASE/'nesma.db'}").strip()
 if DB_URL.startswith("postgres://"): DB_URL=DB_URL.replace("postgres://","postgresql://",1)
+if DB_URL.startswith("postgresql://"): DB_URL=DB_URL.replace("postgresql://","postgresql+psycopg://",1)
+if "supabase.com" in DB_URL and "sslmode=" not in DB_URL:
+    DB_URL += ("&" if "?" in DB_URL else "?") + "sslmode=require"
 engine=create_engine(DB_URL,connect_args={"check_same_thread":False} if DB_URL.startswith("sqlite") else {})
 SessionLocal=sessionmaker(bind=engine,autocommit=False,autoflush=False)
 class Base(DeclarativeBase): pass
