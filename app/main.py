@@ -269,6 +269,19 @@ def add_employee(x:EmployeeIn):
         e=Employee(name=x.name,phone=x.phone,role=x.role);db.add(e);db.flush()
         db.add(User(email=email,password_hash=pw_hash(x.password),role="employee",employee_id=e.id,can_create_tasks=x.can_create_tasks,can_create_projects=x.can_create_projects))
         db.commit();db.refresh(e);return {"id":e.id,"name":e.name,"email":email}
+@app.delete("/api/employees/{eid}")
+def delete_employee(eid:int):
+    # Archive rather than hard-delete: attendance, timesheets and project history
+    # retain their employee foreign keys, while the account immediately loses access.
+    with SessionLocal() as db:
+        e=db.get(Employee,eid)
+        if not e:raise HTTPException(404,"Employee not found")
+        e.active=False
+        u=db.query(User).filter(User.employee_id==eid).first()
+        if u:u.active=False
+        db.commit()
+        return {"ok":True,"archived":True,"message":"Employee removed and login access disabled"}
+
 @app.patch("/api/employees/{eid}")
 def update_employee(eid:int,payload:dict):
     with SessionLocal() as db:
