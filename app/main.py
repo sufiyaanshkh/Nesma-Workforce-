@@ -12,11 +12,26 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 BASE=Path(__file__).resolve().parent.parent
 DB_URL=os.getenv("DATABASE_URL",f"sqlite:///{BASE/'nesma.db'}").strip()
-if DB_URL.startswith("postgres://"): DB_URL=DB_URL.replace("postgres://","postgresql://",1)
-if DB_URL.startswith("postgresql://"): DB_URL=DB_URL.replace("postgresql://","postgresql+psycopg://",1)
-if "supabase.com" in DB_URL and "sslmode=" not in DB_URL:
+if DB_URL.startswith("postgres://"):
+    DB_URL=DB_URL.replace("postgres://","postgresql://",1)
+if DB_URL.startswith("postgresql://"):
+    DB_URL=DB_URL.replace("postgresql://","postgresql+psycopg://",1)
+# Prisma Postgres requires TLS. Its pooled hostname is intended for app traffic.
+if ("prisma.io" in DB_URL or "supabase.com" in DB_URL) and "sslmode=" not in DB_URL:
     DB_URL += ("&" if "?" in DB_URL else "?") + "sslmode=require"
-engine=create_engine(DB_URL,connect_args={"check_same_thread":False} if DB_URL.startswith("sqlite") else {})
+if DB_URL.startswith("sqlite"):
+    engine=create_engine(DB_URL,connect_args={"check_same_thread":False})
+else:
+    # Prisma Postgres uses PgBouncer in transaction mode. Disable psycopg's
+    # automatic server-side prepared statements for compatibility with it.
+    engine=create_engine(
+        DB_URL,
+        pool_pre_ping=True,
+        pool_size=3,
+        max_overflow=2,
+        pool_recycle=1800,
+        connect_args={"prepare_threshold":0,"connect_timeout":10},
+    )
 SessionLocal=sessionmaker(bind=engine,autocommit=False,autoflush=False)
 class Base(DeclarativeBase): pass
 class CompanySettings(Base):
@@ -207,7 +222,13 @@ class AttendanceEdit(BaseModel): clock_in:datetime|None=None;clock_out:datetime|
 @app.get("/")
 def home(): return FileResponse(BASE/"static/index.html")
 @app.get("/api/health")
-def health(): return {"status":"online","service":"nesma-workforce","version":"2.0.0","time":now().isoformat()}
+def health():
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return {"status":"online","database":"connected","service":"nesma-workforce","version":"3.1.0","time":now().isoformat()}
+    except Exception:
+        return JSONResponse({"status":"degraded","database":"unavailable","service":"nesma-workforce","version":"3.1.0","time":now().isoformat()},status_code=503)
 @app.get("/api/bootstrap")
 def bootstrap():
     with SessionLocal() as db:
